@@ -1,36 +1,38 @@
 #include "vgmb/plugins/ZipArchivePlugin.hpp"
+#include "../InternalUtils.hpp"
 
-#include <algorithm>
-#include <cctype>
 #include <miniz.h>
 
 namespace vgmb {
 
+// Internal state holding the miniz archive handle and file list.
 struct ZipArchivePlugin::Impl {
     mz_zip_archive archive{};
     bool isOpen = false;
     std::vector<std::string> files;
 };
 
+// Creates an unmounted ZipArchivePlugin.
 ZipArchivePlugin::ZipArchivePlugin() : impl_(std::make_unique<Impl>()) {}
 
+// Closes the open ZIP file on destruction.
 ZipArchivePlugin::~ZipArchivePlugin() {
     unmount();
 }
 
+// Returns true if inputPath is a regular .zip, .pk3, or .vgmb file.
 bool ZipArchivePlugin::canHandle(const std::filesystem::path& inputPath) const {
     std::error_code ec;
     if (!std::filesystem::is_regular_file(inputPath, ec)) {
         return false;
     }
 
-    std::string ext = inputPath.extension().string();
-    std::transform(ext.begin(), ext.end(), ext.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    std::string ext = internal::toLower(inputPath.extension().string());
 
     return ext == ".zip" || ext == ".pk3" || ext == ".vgmb";
 }
 
+// Opens the ZIP file with miniz and collects the names of all non-directory entries.
 bool ZipArchivePlugin::mount(const std::filesystem::path& inputPath,
                              const MountOptions& /*options*/) {
     unmount();
@@ -57,10 +59,12 @@ bool ZipArchivePlugin::mount(const std::filesystem::path& inputPath,
     return true;
 }
 
+// Returns the list of file paths inside the open ZIP.
 std::vector<std::string> ZipArchivePlugin::listFiles() const {
     return impl_->files;
 }
 
+// Extracts one entry from the ZIP into tempDir and returns its disk path.
 std::filesystem::path ZipArchivePlugin::extractFile(
     const std::string& virtualPath,
     const std::filesystem::path& tempDir) {
@@ -82,6 +86,7 @@ std::filesystem::path ZipArchivePlugin::extractFile(
     return outPath;
 }
 
+// Closes the miniz reader and clears the indexed file list.
 void ZipArchivePlugin::unmount() {
     if (impl_ && impl_->isOpen) {
         mz_zip_reader_end(&impl_->archive);

@@ -1,148 +1,127 @@
 #include "vgmb/plugins/LooseFilesDiscoveryPlugin.hpp"
+#include "vgmb/AudioProber.hpp"
+#include "../InternalUtils.hpp"
 
 #include <algorithm>
 #include <cctype>
-#include <map>
-#include <unordered_set>
-
-#include "vgmb/AudioProber.hpp"
+#include <filesystem>
+#include <iomanip>
+#include <iostream>
+#include <unordered_map>
 
 namespace vgmb {
 
 namespace {
 
-std::string toLower(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return s;
-}
+// Wraps a single playable audio file or subsong into a Single-mode DiscoveredSong.
+DiscoveredSong makeSingleSong(const std::string& virtualPath,
+                              const std::string& filename,
+                              int subsong,
+                              const AudioMetadata& info) {
+    DiscoveredSong song{};
 
-// Skip obvious non-audio files so we don't waste time extracting/probing them
-bool isLikelyNonAudio(const std::filesystem::path& path) {
-    static const std::unordered_set<std::string> ignoredExts = {
-        ".txt", ".json", ".xml", ".ini", ".cfg", ".md", ".csv",
-        ".png", ".jpg", ".jpeg", ".bmp", ".tga", ".dds", ".gif",
-        ".exe", ".dll", ".so", ".dylib", ".pdb", ".lib", ".obj",
-        ".zip", ".7z", ".rar", ".vgmb", ".cpp", ".hpp", ".h", ".c"
-    };
-    return ignoredExts.count(toLower(path.extension().string())) > 0;
-}
-
-// Splits a filename stem like "city_ruins_quiet" into {"city_ruins", "quiet"}.
-// If no known variant suffix matches, returns {stem, "main"}.
-std::pair<std::string, std::string> splitStemAndVariant(const std::string& stem) {
-    static const std::vector<std::string> suffixes = {
-        "quiet", "medium", "dynamic", "vocals", "vocal",
-        "instrumental", "inst", "8bit", "calm", "battle",
-        "ablaze", "intro", "loop", "outro", "alt",
-        "phase1", "phase2", "phase3", "phase_1", "phase_2", "phase_3"
-    };
-
-    std::string lowerStem = toLower(stem);
-    for (const auto& suffix : suffixes) {
-        std::string token = "_" + suffix;
-        if (lowerStem.size() > token.size() &&
-            lowerStem.compare(lowerStem.size() - token.size(), token.size(), token) == 0) {
-            std::string base = stem.substr(0, stem.size() - token.size());
-            return {base, suffix};
-        }
+    std::string title = std::filesystem::path(filename).stem().string();
+    if (subsong > 0) {
+        std::string subLabel = !info.streamName.empty()
+                                   ? internal::sanitizeFilename(info.streamName)
+                                   : ("#" + std::to_string(subsong));
+        title += "_" + subLabel;
     }
 
-    return {stem, "main"};
-}
+    song.manifest.title      = title;
+    song.manifest.mode       = PlayMode::Single;
+    song.manifest.sampleRate = info.sampleRate;
+    song.manifest.loopStart  = info.hasLoop ? info.loopStart : 0;
+    song.manifest.loopEnd    = info.hasLoop ? info.loopEnd : info.numSamples;
 
-struct ProbedEntry {
-    std::string virtualPath;
-    std::string filename;
-    std::string variantId;
-    AudioInfo info;
-};
+    std::string archiveAudioPath = "raw/" + filename;
+    Variant v{};
+    v.id            = "main";
+    v.file          = archiveAudioPath;
+    v.subsong       = subsong;
+    v.totalChannels = info.channels;
+    v.numSamples    = info.numSamples;
+    v.hasLoop       = info.hasLoop;
+    v.loopStart     = info.hasLoop ? info.loopStart : 0;
+    v.loopEnd       = info.hasLoop ? info.loopEnd : info.numSamples;
+    song.manifest.variants.push_back(std::move(v));
+    song.sources.push_back(DiscoveredVariantSource{"main", virtualPath, subsong});
+
+    return song;
+}
 
 } // namespace
 
+// Returns true whenever the mounted archive contains at least one file.
 bool LooseFilesDiscoveryPlugin::canHandle(const IArchivePlugin& archive) const {
     return !archive.listFiles().empty();
 }
 
+// Scans all files with supported audio extensions and creates one Single song per playable subsong.
 std::vector<DiscoveredSong> LooseFilesDiscoveryPlugin::discover(
     IArchivePlugin& archive,
     const std::filesystem::path& tempDir) {
-    // Group probed audio files by "parentFolder/baseStem" so songs in different folders don't collide
-    std::map<std::string, std::vector<ProbedEntry>> groups;
-
-    for (const auto& virtualPath : archive.listFiles()) {
-        std::filesystem::path vPath(virtualPath);
-        if (isLikelyNonAudio(vPath)) {
-            continue;
-        }
-
-        std::filesystem::path diskPath = archive.extractFile(virtualPath, tempDir);
-        if (diskPath.empty()) {
-            continue;
-        }
-
-        auto info = ProbeAudio(diskPath);
-        if (!info) {
-            continue; // Not a supported audio file
-        }
-
-        auto [baseStem, variantId] = splitStemAndVariant(vPath.stem().string());
-        std::string groupKey = vPath.parent_path().generic_string() + "/" + toLower(baseStem);
-
-        groups[groupKey].push_back(ProbedEntry{
-            virtualPath,
-            vPath.filename().string(),
-            variantId,
-            *info
-        });
-    }
-
     std::vector<DiscoveredSong> songs;
-    songs.reserve(groups.size());
+    std::unordered_map<std::string, size_t> extCounts;
 
-    for (auto& [groupKey, entries] : groups) {
-        if (entries.empty()) {
+    const auto& files = archive.listFiles();
+    size_t candidates = 0;
+
+    std::cout << "[Discovery] libvgmstream formats loaded: "
+              << GetSupportedAudioExtensions().size() << "\n";
+
+    // Iterate through every file, count extensions, and probe candidate audio files.
+    for (const auto& virtualPath : files) {
+        std::filesystem::path vPath(virtualPath);
+        std::string ext = internal::toLower(vPath.extension().string());
+        extCounts[ext.empty() ? "(none)" : ext]++;
+
+        if (!internal::shouldProbeAudioFile(vPath)) {
             continue;
         }
 
-        const auto& first = entries.front();
-        DiscoveredSong song;
+        ++candidates;
 
-        // Derive clean title from the first entry's base stem
-        auto [baseTitle, _] = splitStemAndVariant(
-            std::filesystem::path(first.virtualPath).stem().string());
-        song.manifest.title = baseTitle;
-        song.manifest.sampleRate = first.info.sampleRate;
-        song.manifest.loopStart = first.info.hasLoop ? first.info.loopStart : 0;
-        song.manifest.loopEnd = first.info.hasLoop ? first.info.loopEnd : first.info.numSamples;
-
-        // Decide PlayMode: Single (1 file), Layered (identical timing/loops), or Sequential
-        if (entries.size() == 1) {
-            song.manifest.mode = PlayMode::Single;
-        } else {
-            bool allSynced = true;
-            for (size_t i = 1; i < entries.size(); ++i) {
-                const auto& a = first.info;
-                const auto& b = entries[i].info;
-                if (a.sampleRate != b.sampleRate ||
-                    a.numSamples != b.numSamples ||
-                    a.loopStart != b.loopStart ||
-                    a.loopEnd != b.loopEnd) {
-                    allSynced = false;
-                    break;
-                }
+        // Print the first 5 candidate headers to verify decryption & magic bytes
+        if (candidates <= 5 && archive.supportsRandomAccess()) {
+            uint8_t hdr[16]{};
+            size_t got = archive.readFileRange(virtualPath, 0, hdr, sizeof(hdr));
+            std::cout << "  [Probe #" << candidates << "] " << virtualPath
+                      << " (size=" << archive.getFileSize(virtualPath)
+                      << ", read=" << got << ") hex=";
+            for (size_t i = 0; i < got; ++i) {
+                std::cout << std::hex << std::setw(2) << std::setfill('0')
+                          << static_cast<int>(hdr[i]);
             }
-            song.manifest.mode = allSynced ? PlayMode::Layered : PlayMode::Sequential;
+            std::cout << std::dec << " ascii=\"";
+            for (size_t i = 0; i < got; ++i) {
+                char c = static_cast<char>(hdr[i]);
+                std::cout << (std::isprint(static_cast<unsigned char>(c)) ? c : '.');
+            }
+            std::cout << "\"\n";
         }
 
-        for (const auto& entry : entries) {
-            std::string archiveAudioPath = "raw/" + entry.filename;
-            song.manifest.variants.push_back(Variant{entry.variantId, archiveAudioPath, 0});
-            song.sources.push_back(DiscoveredVariantSource{entry.variantId, entry.virtualPath, 0});
-        }
-
-        songs.push_back(std::move(song));
+        // Probe all playable subsongs and emit each as a standalone song.
+        std::string filename = vPath.filename().string();
+        internal::probeArchiveFileSubsongs(
+            archive, virtualPath, tempDir,
+            [&](int subsong, AudioMetadata&& meta) {
+                songs.push_back(makeSingleSong(virtualPath, filename, subsong, meta));
+            });
     }
+
+    std::cout << "[Discovery] Probed " << candidates << " candidate(s) out of "
+              << files.size() << " file(s).\n";
+
+    // Print the 10 most common file extensions to help diagnose unexpected archives.
+    std::vector<std::pair<std::string, size_t>> sortedExts(extCounts.begin(), extCounts.end());
+    std::sort(sortedExts.begin(), sortedExts.end(),
+              [](const auto& a, const auto& b) { return a.second > b.second; });
+    std::cout << "[Discovery] Top extensions in archive:";
+    for (size_t i = 0; i < std::min<size_t>(10, sortedExts.size()); ++i) {
+        std::cout << " " << sortedExts[i].first << "(" << sortedExts[i].second << ")";
+    }
+    std::cout << "\n";
 
     return songs;
 }
